@@ -1,14 +1,10 @@
 'use strict';
 
 // ——— CONFIG ———
-const COLS = 8, ROWS = 8, N = COLS * ROWS;
-
-// Fixed 3-brick vertical strip at centre — idle teaser
-const IDLE_BRICKS = (() => {
-  const col = Math.floor(COLS / 2) - 1;
-  const r0  = Math.floor((ROWS - 3) / 2);
-  return [0, 1, 2].map(r => (r0 + r) * COLS + col);
-})();
+const COLS = 6, ROWS = 8, N = COLS * ROWS;
+const PERMANENT_COUNT = 6;
+const PERMANENT_MIN_FRACTION = 0.70;
+const PERMANENT_MAX_FRACTION = 0.90;
 
 const LAYER_OVERLAY  = [
   'rgba(18,14,10,0.64)', 'rgba(18,14,10,0.54)', 'rgba(18,14,10,0.44)',
@@ -25,12 +21,10 @@ const o4 = new Float32Array(N), o5 = new Float32Array(N), o6 = new Float32Array(
 const o7 = new Float32Array(N), t1 = new Float32Array(N);
 
 let idleMode      = true;
-let idlePhase     = 'waiting';
-let idleTarget    = 0;
-let idleTimestamp = Date.now() + 1200;
 let dragState     = null;
-let openCells     = []; // [{ index, openedAt }] — max 15, auto-close 12 s
+let openCells     = []; // [{ index, openedAt, permanent? }] — non-permanents capped at 15, auto-close 12 s
 let allClosedSince = Date.now();
+let permanentWindows = []; // [{ index, fraction, sign }] — always-open windows, identical across peers
 
 // ——— NETWORK STATE ———
 let socket         = null;
@@ -128,18 +122,6 @@ function stopScrape() {
   osc.start(); osc.stop(AC.currentTime + 0.35);
 }
 
-function playIdleCreak() {
-  ensureAudio();
-  const src = AC.createBufferSource(); src.buffer = noiseBuffer;
-  const f   = AC.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 280; f.Q.value = 2.5;
-  const g   = AC.createGain();
-  g.gain.setValueAtTime(0, AC.currentTime);
-  g.gain.linearRampToValueAtTime(0.07, AC.currentTime + 0.4);
-  g.gain.linearRampToValueAtTime(0,    AC.currentTime + 1.8);
-  src.connect(f); f.connect(g); g.connect(AC.destination);
-  src.start(); src.stop(AC.currentTime + 1.8);
-}
-
 // ——— GEOMETRY ———
 const ci       = (col, row) => row * COLS + col;
 const brickW   = ()         => Math.round(canvas.width / COLS);
@@ -148,36 +130,80 @@ const cellX    = (col, row) => col * brickW() + rowShift(row);
 const cellY    = row        => Math.round(row * canvas.height / ROWS);
 const cellH    = row        => cellY(row + 1) - cellY(row);
 
+// ——— PERMANENT WINDOWS ———
+function generatePermanentWindows() {
+  const CENTER_LO = 3, CENTER_HI = 4;
+  const all = [];
+  // for (let r = 0; r < ROWS; r++) {
+  //   const weight = (r >= CENTER_LO && r <= CENTER_HI) ? 8 : 1; // 8× instead of 3×
+  //   for (let c = 0; c < COLS; c++) all.push({ index: ci(c, r), col: c, row: r, weight });
+  // }
+  for (let r = 0; r < ROWS; r++) {
+    const rowW = (r >= CENTER_LO && r <= CENTER_HI) ? 3 : 1;
+    for (let c = 0; c < COLS; c++) {
+      const colCenter = (COLS - 1) / 2; // 2.5 for 6 cols
+      const colW = (Math.abs(c - colCenter) < 1.5) ? 3 : 1; // cols 1–4 favored
+      all.push({ index: ci(c, r), col: c, row: r, weight: rowW * colW });
+    }
+  }
+  const chosen = [];
+  const adjacent = (a, b) => Math.abs(a.row - b.row) <= 1 && Math.abs(a.col - b.col) <= 1;
+
+  for (let i = 0; i < PERMANENT_COUNT; i++) {
+    let pool = all.filter(x => !chosen.some(y => y.index === x.index || adjacent(x, y)));
+    if (pool.length === 0) pool = all.filter(x => !chosen.some(y => y.index === x.index));
+    if (pool.length === 0) break;
+
+    let total = 0;
+    for (const x of pool) total += x.weight;
+    let pick = Math.random() * total;
+    let sel  = pool[pool.length - 1];
+    for (const x of pool) { pick -= x.weight; if (pick <= 0) { sel = x; break; } }
+    chosen.push(sel);
+  }
+
+  return chosen.map(c => ({
+    index: c.index,
+    fraction: PERMANENT_MIN_FRACTION + Math.random() * (PERMANENT_MAX_FRACTION - PERMANENT_MIN_FRACTION),
+    sign: Math.random() < 0.5 ? -1 : 1,
+  }));
+}
+
+function applyPermanentWindows(windows) {
+  for (let i = openCells.length - 1; i >= 0; i--) {
+    if (openCells[i].permanent) {
+      t1[openCells[i].index] = 0;
+      openCells.splice(i, 1);
+    }
+  }
+  permanentWindows = windows.slice();
+  for (const w of permanentWindows) {
+    openCells.push({ index: w.index, openedAt: Infinity, permanent: true });
+  }
+}
+
+function permanentTarget(w) { return w.fraction * brickW() * w.sign; }
+
+function permanentByIndex(idx) { return permanentWindows.find(w => w.index === idx); }
+
+function bottomMostPermanent() {
+  if (permanentWindows.length === 0) return null;
+  let best = permanentWindows[0];
+  let bestRow = Math.floor(best.index / COLS), bestCol = best.index % COLS;
+  for (const w of permanentWindows) {
+    const r = Math.floor(w.index / COLS), c = w.index % COLS;
+    if (r > bestRow || (r === bestRow && c < bestCol)) { best = w; bestRow = r; bestCol = c; }
+  }
+  return best;
+}
+
 // ——— UPDATE ———
 function update() {
-  const mx  = brickW();
-  const tol = mx * 0.025;
   const now = Date.now();
 
-  if (idleMode && !dragState) {
-    if (idlePhase === 'waiting') {
-      for (let i = 0; i < N; i++) t1[i] = 0;
-      if (now > idleTimestamp) {
-        idleTarget = mx * (0.70 + Math.random() * 0.20);
-        idlePhase  = 'opening';
-        playIdleCreak();
-      }
-    } else if (idlePhase === 'opening') {
-      for (let i = 0; i < N; i++) t1[i] = IDLE_BRICKS.includes(i) ? idleTarget : 0;
-      if (Math.abs(o1[IDLE_BRICKS[0]] - idleTarget) < tol) {
-        idlePhase     = 'holding';
-        idleTimestamp = now + 1200 + Math.random() * 1500;
-      }
-    } else if (idlePhase === 'holding') {
-      for (let i = 0; i < N; i++) t1[i] = IDLE_BRICKS.includes(i) ? idleTarget : 0;
-      if (now > idleTimestamp) idlePhase = 'closing';
-    } else {
-      for (let i = 0; i < N; i++) t1[i] = 0;
-      if (IDLE_BRICKS.every(b => Math.abs(o1[b]) < tol)) {
-        idlePhase     = 'waiting';
-        idleTimestamp = now + 800 + Math.random() * 1200;
-      }
-    }
+  // Permanent windows: re-pin targets each frame so canvas resize stays proportional
+  for (const w of permanentWindows) {
+    if (!dragState || dragState.index !== w.index) t1[w.index] = permanentTarget(w);
   }
 
   // Lerp + cascade in a single pass
@@ -193,19 +219,23 @@ function update() {
     }
   }
 
-  // Auto-close bricks after 12 s
+  // Auto-close non-permanent bricks after 12 s
+  let nonPermanentOpen = 0;
   for (let k = openCells.length - 1; k >= 0; k--) {
+    if (openCells[k].permanent) continue;
+    nonPermanentOpen++;
     if (now - openCells[k].openedAt > 12000) {
       if (socket) socket.emit('brick-close', { index: openCells[k].index });
       t1[openCells[k].index] = 0;
       openCells.splice(k, 1);
+      nonPermanentOpen--;
     }
   }
-  if (openCells.length > 0) allClosedSince = now;
+  if (nonPermanentOpen > 0) allClosedSince = now;
 
-  // Auto-activate idle 5 s after all bricks closed
-  if (!idleMode && !dragState && openCells.length === 0 && now - allClosedSince > 5000) {
-    idleMode = true; idlePhase = 'waiting'; idleTimestamp = now + 500;
+  // Auto-activate idle 5 s after all user-opened bricks closed
+  if (!idleMode && !dragState && nonPermanentOpen === 0 && now - allClosedSince > 5000) {
+    idleMode = true;
   }
 }
 
@@ -315,28 +345,26 @@ function draw() {
 }
 
 function drawIdleIcon() {
-  if (!iconLoaded || !idleMode || idleTarget <= 0) return;
-  const alpha = Math.min(1, o1[IDLE_BRICKS[0]] / idleTarget);
-  if (alpha < 0.02) return;
+  if (!iconLoaded || !idleMode) return;
+  const anchor = bottomMostPermanent();
+  if (!anchor) return;
 
   const t    = Date.now() / 1000;
   const bw   = brickW();
-  const mid  = IDLE_BRICKS[1];
-  const mRow = Math.floor(mid / COLS);
-  const mCol = mid % COLS;
-  const bh   = cellH(mRow);
+  const row  = Math.floor(anchor.index / COLS);
+  const col  = anchor.index % COLS;
+  const bh   = cellH(row);
+  const bottomY = cellY(row) + bh;
 
-  const botRow  = Math.floor(IDLE_BRICKS[2] / COLS);
-  const bottomY = cellY(botRow) + cellH(botRow);
-  const iconH   = bh * 0.85;
-  const iconW   = iconH * (iconSlide.naturalWidth / Math.max(1, iconSlide.naturalHeight));
-  const iconX   = cellX(mCol, mRow) + bw / 2 - iconW / 2;
-  const iconY   = bottomY + 14 + Math.sin(t * 1.8) * 5;
+  const iconH = bh * 0.85;
+  const iconW = iconH * (iconSlide.naturalWidth / Math.max(1, iconSlide.naturalHeight));
+  const iconX = cellX(col, row) + bw / 2 - iconW / 2;
+  const iconY = bottomY + 14 + Math.sin(t * 1.8) * 5;
 
   const pulse = 0.80 + 0.20 * Math.sin(t * 2.2);
 
   ctx.save();
-  ctx.globalAlpha = alpha * pulse;
+  ctx.globalAlpha = pulse;
   ctx.shadowColor = 'rgba(255,225,150,1.0)';
   ctx.shadowBlur  = 35 + 15 * Math.sin(t * 1.5);
   ctx.drawImage(iconSlide, iconX, iconY, iconW, iconH);
@@ -372,12 +400,15 @@ function hitCell(px, py) {
 function pressAt(px, py) {
   const idx = hitCell(px, py);
   if (idx < 0) return;
-  if (idleMode) { idleMode = false; idlePhase = 'waiting'; for (const b of IDLE_BRICKS) t1[b] = 0; }
+  if (idleMode) idleMode = false;
   const existing = openCells.find(c => c.index === idx);
   if (existing) {
-    existing.openedAt = Date.now();
+    if (!existing.permanent) existing.openedAt = Date.now();
   } else {
-    if (openCells.length >= 15) t1[openCells.shift().index] = 0;
+    if (openCells.length >= 15) {
+      const k = openCells.findIndex(c => !c.permanent);
+      if (k >= 0) { t1[openCells[k].index] = 0; openCells.splice(k, 1); }
+    }
     t1[idx] = o1[idx];
     openCells.push({ index: idx, openedAt: Date.now() });
   }
@@ -399,8 +430,10 @@ function moveAt(px) {
 }
 
 function endDrag() {
-  if (socket && dragState) {
-    socket.emit('brick-release', { index: dragState.index, target: t1[dragState.index] });
+  if (dragState) {
+    const perm = permanentByIndex(dragState.index);
+    if (perm) t1[dragState.index] = permanentTarget(perm);
+    if (socket) socket.emit('brick-release', { index: dragState.index, target: t1[dragState.index] });
   }
   lastDragEmitX = null;
   stopScrape();
@@ -447,6 +480,11 @@ function setupNetwork() {
   socket.on('role-assigned', ({ role }) => {
     myRole = role;
     console.log('Role assigned:', role);
+    if (role === 'mac') {
+      const windows = generatePermanentWindows();
+      applyPermanentWindows(windows);
+      socket.emit('windows-config', { windows });
+    }
   });
 
   socket.on('peer-joined', () => {
@@ -456,6 +494,14 @@ function setupNetwork() {
     } else {
       peerInitPending = isInitiator;
     }
+    if (myRole === 'mac' && permanentWindows.length > 0) {
+      socket.emit('windows-config', { windows: permanentWindows });
+    }
+  });
+
+  socket.on('remote-windows-config', ({ windows }) => {
+    if (!Array.isArray(windows)) return;
+    applyPermanentWindows(windows);
   });
 
   socket.on('signal', ({ data }) => {
@@ -474,13 +520,16 @@ function setupNetwork() {
   socket.on('remote-brick-open', ({ index, target }) => {
     const existing = openCells.find(c => c.index === index);
     if (existing) {
-      existing.openedAt = Date.now();
+      if (!existing.permanent) existing.openedAt = Date.now();
     } else {
-      if (openCells.length >= 15) t1[openCells.shift().index] = 0;
+      if (openCells.length >= 15) {
+        const k = openCells.findIndex(c => !c.permanent);
+        if (k >= 0) { t1[openCells[k].index] = 0; openCells.splice(k, 1); }
+      }
       openCells.push({ index, openedAt: Date.now() });
     }
     t1[index] = target;
-    if (idleMode) { idleMode = false; idlePhase = 'waiting'; for (const b of IDLE_BRICKS) t1[b] = 0; }
+    if (idleMode) idleMode = false;
   });
 
   socket.on('remote-brick-drag', ({ index, offset }) => {
@@ -488,10 +537,12 @@ function setupNetwork() {
   });
 
   socket.on('remote-brick-release', ({ index, target }) => {
-    t1[index] = target;
+    const perm = permanentByIndex(index);
+    t1[index] = perm ? permanentTarget(perm) : target;
   });
 
   socket.on('remote-brick-close', ({ index }) => {
+    if (permanentByIndex(index)) return; // permanents never close
     t1[index] = 0;
     const k = openCells.findIndex(c => c.index === index);
     if (k !== -1) openCells.splice(k, 1);

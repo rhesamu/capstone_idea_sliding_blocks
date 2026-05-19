@@ -32,7 +32,8 @@ io.on('connection', (socket) => {
   });
 
   ['block-move', 'board-sync', 'board-reset',
-   'brick-open', 'brick-drag', 'brick-release', 'brick-close'].forEach((evt) => {
+   'brick-open', 'brick-drag', 'brick-release', 'brick-close',
+   'windows-config'].forEach((evt) => {
     socket.on(evt, (payload) => {
       const other = room[otherRole(socket.data.role)];
       if (other) io.to(other).emit('remote-' + evt, payload);
